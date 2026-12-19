@@ -135,6 +135,9 @@ def pause_key():
 class Transfer:
     def __init__(self, total=0):
         self.total = total
+        self.pack_start = self.files = 0
+        self.package = self.packages = self.volume = self.volumes = 1
+        self.pack_size = self.pack_done = self.attempt = self.part_start = 0
         self.started = time.monotonic()
         self.paused = self.done = self.baseline = self.size = 0
 
@@ -148,11 +151,84 @@ class Transfer:
         eta = "估算中"
         if gained > 0 and elapsed >= 3 and self.total > progress:
             eta = duration((self.total - progress) * elapsed / gained)
-        pct = min(100, 100 * progress / max(1, self.total))
-        return (
-            f"总 {pct:5.1f}%  卷 {current/M:.0f}MiB  {speed}/s  "
-            f"用时 {duration(elapsed)}  剩余约 {eta}  P暂停"
+        sent = progress - self.done
+        pack_time = elapsed - self.pack_start
+        pack_sent = self.pack_done + sent
+        pack_eta = (
+            duration((self.pack_size - pack_sent) * pack_time / pack_sent)
+            if pack_sent and pack_time >= 2
+            else "估算中"
         )
+        seconds = max(0, elapsed - self.part_start)
+        avg = gained / max(0.001, elapsed)
+        part_eta = (
+            duration((self.size - sent) * seconds / sent)
+            if sent and seconds >= 2
+            else "估算中"
+        )
+
+        def row(title, amount, total):
+            pct = min(1, amount / max(1, total))
+            filled = int(pct * 16)
+            bar = "#" * filled + "-" * (16 - filled)
+            return f"{title} [{bar}] {pct:6.2%}  {human(amount)} / {human(total)}"
+
+        return "\n".join(
+            [
+                f"包 {self.package}/{self.packages}   {self.files} 个文件   分卷 {self.volume}/{self.volumes}   尝试 {self.attempt}/{len(DELAYS)+1}",
+                row("本卷", sent, self.size),
+                row("本包", self.pack_done + sent, self.pack_size or self.size),
+                row("总体", progress, self.total),
+                f"实时 {speed}/s   本次平均 {human(avg)}/s",
+                f"本卷用时 {duration(seconds)}   本卷剩余约 {part_eta}",
+                f"本包用时 {duration(pack_time)}   本包剩余约 {pack_eta}",
+                f"本次用时 {duration(elapsed)}   全部剩余约 {eta}",
+            ]
+        )
+
+
+def human(value):
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return f"{value:.2f} {unit}"
+        value /= 1024
+
+
+def live_console():
+    if not sys.stdout.isatty():
+        return False
+    if os.name != "nt":
+        return True
+    import ctypes
+
+    k = ctypes.windll.kernel32
+    k.GetStdHandle.restype = ctypes.c_void_p
+    handle = ctypes.c_void_p(k.GetStdHandle(-11))
+    mode = ctypes.c_ulong()
+    return bool(
+        k.GetConsoleMode(handle, ctypes.byref(mode))
+        and k.SetConsoleMode(handle, mode.value | 4)
+    )
+
+
+class Dashboard:
+    def __init__(self):
+        self.live = live_console()
+        self.lines = 0
+        self.width = 0
+
+    def draw(self, text):
+        width = shutil.get_terminal_size().columns
+        if not self.live or width < 68:
+            self.lines = 0
+            print(text, flush=True)
+            return 10
+        lines = text.splitlines()
+        prefix = f"\033[{self.lines}A" if self.lines and width == self.width else ""
+        print(prefix + "\n".join("\r\033[2K" + line for line in lines), flush=True)
+        self.lines = len(lines)
+        self.width = width
+        return 1
 
 
 transfer = Transfer()
@@ -221,19 +297,25 @@ def monitor(command, timeout):
     reader.start()
     stalled = False
     redraw = 0
+    board = Dashboard()
     print("上传中  |  P 暂停或继续（无需回车）  |  Ctrl+C 停止并返回菜单", flush=True)
     try:
         while proc.poll() is None:
             if pause_key():
                 try:
+                    board.lines = 0
                     wait_for_resume(proc)
                 except psutil.NoSuchProcess:
                     break
                 last = time.monotonic()
                 redraw = 0
             if time.monotonic() >= redraw:
-                print("\r" + transfer.status(*display) + "   ", end="", flush=True)
-                redraw = time.monotonic() + 1
+                gap = int(max(0, time.monotonic() - last))
+                panel = (
+                    transfer.status(*display)
+                    + f"\n无进展 {gap}/{timeout:g}s   P 暂停/继续   Ctrl+C 返回菜单"
+                )
+                redraw = time.monotonic() + board.draw(panel)
             if time.monotonic() - last >= timeout:
                 stalled = True
                 break
@@ -277,9 +359,17 @@ def upload(folder, path):
         f"{path.name}  |  本卷 {size/M:.1f} MiB  |  已完成约 {transfer.done/M/1024:.2f} / {transfer.total/M/1024:.2f} GiB"
     )
 
+    transfer.attempt = 0
+
     def send():
+        transfer.attempt += 1
+        transfer.part_start = transfer.elapsed()
         reason = monitor(backend.command(path, folder), STALL)
+        print("正在核对远端文件大小…", flush=True)
         if backend.remote_ok(folder, path.name, size):
+            print(
+                f"本卷 100%  已确认 {human(size)}  用时 {duration(transfer.elapsed()-transfer.part_start)}"
+            )
             return True
         return reason + "，远端大小未确认"
 
@@ -360,6 +450,7 @@ def backup(root, groups, limit, dest, user, password=None):
             )
             stage.mkdir(exist_ok=True)
             with tempfile.TemporaryDirectory(dir=stage) as tmp:
+                print("正在加密并测试本包…", flush=True)
                 parts = pack(root, batch, Path(tmp), n, limit, password)
                 rows = []
                 for p in parts:
@@ -367,7 +458,13 @@ def backup(root, groups, limit, dest, user, password=None):
                     p.replace(stage / p.name)
                 job["pending"] = rows
                 save(state, job)
-        for name, size, digest in job["pending"]:
+        transfer.files = len(batch)
+        transfer.pack_start = transfer.elapsed()
+        transfer.package, transfer.packages = i, len(groups)
+        transfer.volumes = len(job["pending"])
+        transfer.pack_done = 0
+        transfer.pack_size = sum(row[1] for row in job["pending"])
+        for transfer.volume, (name, size, digest) in enumerate(job["pending"], 1):
             p = stage / name
             check(
                 p.parent == stage and name.startswith(n + "_") and sha(p) == digest,
@@ -375,6 +472,7 @@ def backup(root, groups, limit, dest, user, password=None):
             )
             upload(folder, p)
             transfer.done += size
+            transfer.pack_done += size
         done[n] = job.pop("pending")
         save(state, job)
         for name, _, _ in done[n]:
@@ -392,6 +490,9 @@ def backup(root, groups, limit, dest, user, password=None):
             ),
             encoding="utf8",
         )
+        print("上传完成清单…")
+        transfer.volume = transfer.volumes = 1
+        transfer.pack_done = transfer.pack_size = 0
         upload(folder, marker)
     state.unlink()
     print(f"本次用时 {duration(transfer.elapsed())}（不含暂停）")

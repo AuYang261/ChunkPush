@@ -36,3 +36,4 @@ python backup.py
 backup.py 管理扫描、加密、续传、进度、暂停和重试。baidu.py 负责客户端配置、认证、远端路径校验、速率策略、命令构造、输出解析及远端检查。新增命令行后端时按该模块接口实现并替换 backend 导入。当前没有其他后端。
 
 在安装依赖后分别运行 python test_restore.py、python test_pause.py、python test_retry.py、python test_priority.py。测试使用临时目录及模拟传输，不向真实网盘发送文件。
+上传面板分别显示当前分卷、当前包和整个任务的进度。每层均显示大小、百分比、用时及剩余时间估计。总体按源文件大小估算，本次平均速度包括复核、打包和重试等待，不含手动暂停。远端确认以大小核对结果为准。
