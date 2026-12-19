@@ -215,24 +215,47 @@ class Dashboard:
     def __init__(self):
         self.live = live_console()
         self.lines = 0
-        self.width = 0
+
+    def clear(self):
+        if self.lines:
+            # Erase only our own rows, leaving previous completion summaries intact.
+            print("\r" + ("\033[1A\033[2K" * self.lines), end="", flush=True)
+            self.lines = 0
 
     def draw(self, text):
-        width = shutil.get_terminal_size().columns
-        if not self.live or width < 68:
-            self.lines = 0
-            print(text, flush=True)
+        if not self.live:
             return 10
-        lines = text.splitlines()
-        prefix = f"\033[{self.lines}A" if self.lines and width == self.width else ""
-        print(prefix + "\n".join("\r\033[2K" + line for line in lines), flush=True)
-        self.lines = len(lines)
-        self.width = width
+        self.clear()
+        width, height = shutil.get_terminal_size()
+        if (width < 76 or height < 12) and "\n" in text:
+            text = " ".join(text.splitlines()[1].split()[:3]) + "  P 暂停"
+            if width < 44:
+                text = "P 暂停"
+        print(text, flush=True)
+        self.lines = len(text.splitlines())
         return 1
 
 
-transfer = Transfer()
+from contextlib import contextmanager
 
+
+@contextmanager
+def phase(text):
+    board = Dashboard()
+    if board.live:
+        board.draw(text)
+    try:
+        yield
+    finally:
+        board.clear()
+
+
+def summary_line(label, size, elapsed):
+    rate = human(size / elapsed) + "/s" if elapsed >= 0.01 else "—"
+    return f"[完成] {label}  |  {human(size)}  |  用时 {duration(elapsed)}  |  平均 {rate}"
+
+
+transfer = Transfer()
 
 def wait_for_resume(proc):
     child = psutil.Process(proc.pid)
@@ -298,12 +321,11 @@ def monitor(command, timeout):
     stalled = False
     redraw = 0
     board = Dashboard()
-    print("上传中  |  P 暂停或继续（无需回车）  |  Ctrl+C 停止并返回菜单", flush=True)
     try:
         while proc.poll() is None:
             if pause_key():
                 try:
-                    board.lines = 0
+                    board.clear()
                     wait_for_resume(proc)
                 except psutil.NoSuchProcess:
                     break
@@ -329,7 +351,7 @@ def monitor(command, timeout):
         proc.wait()
         reader.join()
         proc.stdout.close()
-        print()
+        board.clear()
     if stalled:
         return f"{timeout:g} 秒未见上传量增加，已停止本次上传子进程"
     return reason or f"客户端退出码 {proc.returncode}"
@@ -355,21 +377,24 @@ def retry(label, operation):
 def upload(folder, path):
     size = path.stat().st_size
     transfer.size = size
-    print(
-        f"{path.name}  |  本卷 {size/M:.1f} MiB  |  已完成约 {transfer.done/M/1024:.2f} / {transfer.total/M/1024:.2f} GiB"
-    )
-
     transfer.attempt = 0
+    start = transfer.elapsed()
+    label = f"包 {transfer.package}/{transfer.packages}"
+    if path.suffix == ".txt":
+        label = "校验清单"
+    elif transfer.volumes > 1:
+        label += f" · 卷 {transfer.volume}/{transfer.volumes}"
+    else:
+        label += f" · {transfer.files} 个文件"
 
     def send():
         transfer.attempt += 1
         transfer.part_start = transfer.elapsed()
         reason = monitor(backend.command(path, folder), STALL)
-        print("正在核对远端文件大小…", flush=True)
-        if backend.remote_ok(folder, path.name, size):
-            print(
-                f"本卷 100%  已确认 {human(size)}  用时 {duration(transfer.elapsed()-transfer.part_start)}"
-            )
+        with phase("正在核对远端大小…"):
+            verified = backend.remote_ok(folder, path.name, size)
+        if verified:
+            print(summary_line(label, size, transfer.elapsed() - start), flush=True)
             return True
         return reason + "，远端大小未确认"
 
@@ -437,7 +462,6 @@ def backup(root, groups, limit, dest, user, password=None):
     )
     for i, batch in enumerate(groups, 1):
         n = f"{i:05}共{len(groups):05}"
-        print(f"[{i}/{len(groups)}] {len(batch)} 个文件", flush=True)
         if n in done:
             for name, size, digest in done[n]:
                 retry("复核 " + name, lambda: backend.remote_ok(folder, name, size))
@@ -450,8 +474,8 @@ def backup(root, groups, limit, dest, user, password=None):
             )
             stage.mkdir(exist_ok=True)
             with tempfile.TemporaryDirectory(dir=stage) as tmp:
-                print("正在加密并测试本包…", flush=True)
-                parts = pack(root, batch, Path(tmp), n, limit, password)
+                with phase(f"包 {i}/{len(groups)} 加密并校验中…"):
+                    parts = pack(root, batch, Path(tmp), n, limit, password)
                 rows = []
                 for p in parts:
                     rows.append([p.name, p.stat().st_size, sha(p)])
@@ -473,6 +497,15 @@ def backup(root, groups, limit, dest, user, password=None):
             upload(folder, p)
             transfer.done += size
             transfer.pack_done += size
+        if transfer.volumes > 1:
+            print(
+                summary_line(
+                    f"包 {i}/{len(groups)} 合计 · {transfer.volumes} 卷",
+                    transfer.pack_done,
+                    transfer.elapsed() - transfer.pack_start,
+                ),
+                flush=True,
+            )
         done[n] = job.pop("pending")
         save(state, job)
         for name, _, _ in done[n]:
@@ -490,7 +523,6 @@ def backup(root, groups, limit, dest, user, password=None):
             ),
             encoding="utf8",
         )
-        print("上传完成清单…")
         transfer.volume = transfer.volumes = 1
         transfer.pack_done = transfer.pack_size = 0
         upload(folder, marker)
@@ -663,3 +695,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
