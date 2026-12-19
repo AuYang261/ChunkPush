@@ -1,40 +1,19 @@
-from unittest.mock import patch, Mock
-import sys, time
 import backup as b
-import network_watch as nw
+from unittest.mock import patch, Mock
+from contextlib import redirect_stdout
+from io import StringIO
 
-with patch.object(
-    nw,
-    "fingerprint",
-    side_effect=[("same", "wifi1"), ("same", "wifi2"), ("same", "wifi2")],
-), patch.object(time, "sleep"):
-    w = nw.Watch()
-    w.next_check = 0
-    try:
-        w.poll()
-    except nw.NetworkChanged:
-        pass
-    else:
-        raise AssertionError
-with patch.object(b, "watch", Mock()), patch.object(
-    b, "DELAYS", (0, 0, 0)
-), patch.object(b, "event"), patch.object(
+out = StringIO()
+with redirect_stdout(out), patch.object(
+    b, "live_console", return_value=True
+), patch.object(b, "DELAYS", (0.05, 0.05)), patch.object(
+    b, "event"
+) as log, patch.object(
     b.backend, "rotate_node", return_value="test"
-) as rotate, patch.object(
-    b.backend, "select_node"
-) as reset:
-    b.watch.poll.side_effect = nw.NetworkChanged
-    t = time.monotonic()
-    try:
-        b.monitor([sys.executable, "-c", "import time;time.sleep(15)"], 30)
-    except nw.NetworkChanged:
-        pass
-    else:
-        raise AssertionError
-    assert time.monotonic() - t < 5
-    operation = Mock(side_effect=["fail", "fail", nw.NetworkChanged(), True])
-    b.retry("demo", operation, True)
-    assert operation.call_count == 4
+) as rotate:
+    op = Mock(side_effect=["fail", "fail", True])
+    b.retry("demo", op, True)
     rotate.assert_called_once()
-    reset.assert_called_once_with(0)
+    assert op.call_count == 3 and log.call_count == 3
+    assert "换至 test" in out.getvalue() and out.getvalue().endswith("\033[2K")
 print("PASS")

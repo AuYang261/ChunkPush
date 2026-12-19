@@ -11,9 +11,6 @@ DEFAULTS = dict(source="", low=False, dest="/加密备份", mb=4096, stall=180, 
 
 WORK = BASE / "work"
 import baidu as backend
-from network_watch import NetworkChanged, Watch
-
-watch = None
 
 ZIP = TOOLS / "7za.exe"
 M = 1024**2
@@ -111,7 +108,6 @@ DELAYS = (30, 60, 120, 240, 480)
 
 
 def event(message):
-    print("\n" + message, flush=True)
     try:
         with (BASE / "upload.log").open("a", encoding="utf8") as f:
             f.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} {message}\n")
@@ -225,15 +221,28 @@ class Dashboard:
             print("\r" + ("\033[1A\033[2K" * self.lines), end="", flush=True)
             self.lines = 0
 
-    def draw(self, text):
+    def draw(self, text, compact=None):
         if not self.live:
             return 10
         self.clear()
         width, height = shutil.get_terminal_size()
-        if (width < 76 or height < 12) and "\n" in text:
+        if compact and (width < 76 or height < 12):
+            text = compact
+        elif (width < 76 or height < 12) and "\n" in text:
             text = " ".join(text.splitlines()[1].split()[:3]) + "  P 暂停"
             if width < 44:
                 text = "P 暂停"
+        import unicodedata
+
+        def fit(line):
+            cells = 0
+            for i, ch in enumerate(line):
+                cells += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+                if cells >= width:
+                    return line[:i]
+            return line
+
+        text = "\n".join(fit(line) for line in text.splitlines())
         print(text, flush=True)
         self.lines = len(text.splitlines())
         return 1
@@ -261,21 +270,28 @@ def summary_line(label, size, elapsed):
 transfer = Transfer()
 
 
-def wait_for_resume(proc):
+def wait_for_resume(proc, board, display):
     child = psutil.Process(proc.pid)
     start = time.monotonic()
     child.suspend()
     try:
-        print("\n已暂停上传  |  P 继续  |  Ctrl+C 返回主菜单（保留进度）", flush=True)
-        while not pause_key():
-            if proc.poll() is not None:
+        redraw = 0
+        panel = transfer.status(display[0], "0B")
+        while True:
+            if time.monotonic() >= redraw:
+                paused = duration(time.monotonic() - start)
+                board.draw(
+                    panel + f"\n已暂停 {paused}  |  P 继续  |  Ctrl+C 返回菜单",
+                    f"已暂停 {paused}  P 继续",
+                )
+                redraw = time.monotonic() + 1
+            if pause_key() or proc.poll() is not None:
                 break
             time.sleep(0.12)
     finally:
         if proc.poll() is None:
             child.resume()
         transfer.paused += time.monotonic() - start
-    print("已继续，等待客户端更新进度…", flush=True)
 
 
 def monitor(command, timeout):
@@ -327,12 +343,10 @@ def monitor(command, timeout):
     board = Dashboard()
     try:
         while proc.poll() is None:
-            if watch is not None:
-                watch.poll()
             if pause_key():
                 try:
-                    board.clear()
-                    wait_for_resume(proc)
+                    wait_for_resume(proc, board, display)
+                    display = (display[0], "0B")
                 except psutil.NoSuchProcess:
                     break
                 last = time.monotonic()
@@ -371,36 +385,36 @@ def retry(label, operation, uploading=False):
             if result is True:
                 return
             reason = result or "远端大小未确认"
-        except NetworkChanged:
-            reason = "网络已切换"
         except (OSError, subprocess.SubprocessError) as e:
             reason = type(e).__name__
         if attempt == len(DELAYS):
             event(f"{label}：{reason}，重试已用尽，已保留进度")
-            raise ValueError("上传暂停，选择 2 可继续")
-        if uploading and watch is not None:
-            if reason == "网络已切换":
-                failures = 0
-                backend.select_node(0)
-                event("检测到网络变化，已结束旧连接，立即重新上传当前卷")
-                continue
+            raise ValueError(f"{reason}，重试已用尽，选择 2 可继续")
+        node = ""
+        if uploading:
             failures += 1
             if failures >= 2:
-                event("连续两次上传未确认，切换节点至 " + backend.rotate_node())
+                node = "  换至 " + backend.rotate_node()
+                event("连续两次上传未确认，" + node.strip())
                 failures = 0
         seconds = DELAYS[attempt]
-        event(f"{label}：{reason}，{seconds} 秒后自动重试 {attempt+1}/{len(DELAYS)}，Ctrl+C 取消")
+        count = f"{attempt+1}/{len(DELAYS)}"
+        event(f"{label}：{reason}，{seconds} 秒后自动重试 {count}")
+        board = Dashboard()
         until = time.monotonic() + seconds
-        while time.monotonic() < until:
-            time.sleep(max(0, min(1, until - time.monotonic())))
-            if uploading and watch is not None:
-                try:
-                    watch.poll()
-                except NetworkChanged:
-                    backend.select_node(0)
-                    failures = 0
-                    event("检测到网络变化，提前结束等待并重连")
+        try:
+            while True:
+                left = until - time.monotonic()
+                if left <= 0:
                     break
+                countdown = f"{left:.0f}s 后重试 {count}"
+                board.draw(
+                    f"{label}\n{reason}\n{countdown}{node}  |  Ctrl+C 取消",
+                    countdown + node,
+                )
+                time.sleep(min(1, left))
+        finally:
+            board.clear()
 
 
 def upload(folder, path):
@@ -678,14 +692,11 @@ def run(mode, c):
 
     with (WORK / "lock").open("a+b") as lock:
         msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        global watch
         backend.priority(c["low"])
         backend.select_node(0)
-        watch = Watch()
         try:
             backup(root, groups, mb * M, dest, user)
         finally:
-            watch = None
             if backend.node_index:
                 backend.select_node(0)
 

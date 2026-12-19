@@ -17,7 +17,9 @@ def fake(expr):
 
 assert "停止" in b.monitor(fake("0"), 0.65)
 assert "退出码 0" in b.monitor(fake("i"), 0.65)
-with tempfile.TemporaryDirectory() as d:
+with tempfile.TemporaryDirectory() as d, patch.object(
+    b.backend, "rotate_node", return_value="test"
+):
     b.BASE = Path(d)
     p = b.BASE / "test.7z"
     p.write_bytes(b"abc")
