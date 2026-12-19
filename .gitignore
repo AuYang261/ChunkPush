@@ -1,0 +1,9 @@
+*
+!/.gitignore
+!/README.md
+!/backup.py
+!/baidu.py
+!/requirements.txt
+!/setup_tools.py
+!/ChunkPush.spec
+!/test_*.py
