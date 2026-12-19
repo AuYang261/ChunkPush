@@ -141,3 +141,27 @@ def validate(c):
         and all(x.strip() not in ("", ".", "..") for x in c["dest"].split("/")[1:])
     ):
         raise ValueError("网盘目录请以 / 开头，支持文字、数字、空格、@、英文句点、下划线和短横线。单独的 . 或 .. 不可用")
+
+
+# Only documented Baidu endpoints may receive authenticated requests.
+NODES = (None, "d.pcs.baidu.com", "c.pcs.baidu.com", "pcs.baidu.com")
+node_index = 0
+
+
+def select_node(index):
+    global node_index
+    host = NODES[index]
+    fixed = "true" if host else "false"
+    address = host or "pcs.baidu.com"
+    output = query("config", "set", "--fix_pcs_addr=" + fixed, "--pcs_addr=" + address)
+    if not (
+        re.search(r"(?m)^\s*fix_pcs_addr\s+" + fixed + r"\s", output)
+        and re.search(r"(?m)^\s*pcs_addr\s+" + re.escape(address) + r"\s", output)
+    ):
+        raise ValueError("客户端未确认节点设置，已保留续传记录")
+    node_index = index
+    return host or "自动调度"
+
+
+def rotate_node():
+    return select_node((node_index + 1) % len(NODES))

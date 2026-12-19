@@ -11,6 +11,9 @@ DEFAULTS = dict(source="", low=False, dest="/加密备份", mb=4096, stall=180, 
 
 WORK = BASE / "work"
 import baidu as backend
+from network_watch import NetworkChanged, Watch
+
+watch = None
 
 ZIP = TOOLS / "7za.exe"
 M = 1024**2
@@ -257,6 +260,7 @@ def summary_line(label, size, elapsed):
 
 transfer = Transfer()
 
+
 def wait_for_resume(proc):
     child = psutil.Process(proc.pid)
     start = time.monotonic()
@@ -323,6 +327,8 @@ def monitor(command, timeout):
     board = Dashboard()
     try:
         while proc.poll() is None:
+            if watch is not None:
+                watch.poll()
             if pause_key():
                 try:
                     board.clear()
@@ -357,21 +363,44 @@ def monitor(command, timeout):
     return reason or f"客户端退出码 {proc.returncode}"
 
 
-def retry(label, operation):
+def retry(label, operation, uploading=False):
+    failures = 0
     for attempt in range(len(DELAYS) + 1):
         try:
             result = operation()
             if result is True:
                 return
             reason = result or "远端大小未确认"
+        except NetworkChanged:
+            reason = "网络已切换"
         except (OSError, subprocess.SubprocessError) as e:
             reason = type(e).__name__
         if attempt == len(DELAYS):
             event(f"{label}：{reason}，重试已用尽，已保留进度")
             raise ValueError("上传暂停，选择 2 可继续")
+        if uploading and watch is not None:
+            if reason == "网络已切换":
+                failures = 0
+                backend.select_node(0)
+                event("检测到网络变化，已结束旧连接，立即重新上传当前卷")
+                continue
+            failures += 1
+            if failures >= 2:
+                event("连续两次上传未确认，切换节点至 " + backend.rotate_node())
+                failures = 0
         seconds = DELAYS[attempt]
         event(f"{label}：{reason}，{seconds} 秒后自动重试 {attempt+1}/{len(DELAYS)}，Ctrl+C 取消")
-        time.sleep(seconds)
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            time.sleep(max(0, min(1, until - time.monotonic())))
+            if uploading and watch is not None:
+                try:
+                    watch.poll()
+                except NetworkChanged:
+                    backend.select_node(0)
+                    failures = 0
+                    event("检测到网络变化，提前结束等待并重连")
+                    break
 
 
 def upload(folder, path):
@@ -398,7 +427,7 @@ def upload(folder, path):
             return True
         return reason + "，远端大小未确认"
 
-    retry("上传 " + path.name, send)
+    retry("上传 " + path.name, send, uploading=True)
 
 
 def sha(path):
@@ -649,8 +678,16 @@ def run(mode, c):
 
     with (WORK / "lock").open("a+b") as lock:
         msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        global watch
         backend.priority(c["low"])
-        backup(root, groups, mb * M, dest, user)
+        backend.select_node(0)
+        watch = Watch()
+        try:
+            backup(root, groups, mb * M, dest, user)
+        finally:
+            watch = None
+            if backend.node_index:
+                backend.select_node(0)
 
 
 def main():
@@ -695,4 +732,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
