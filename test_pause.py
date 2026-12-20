@@ -13,5 +13,6 @@ t = b.Transfer(100)
 t.started -= 10
 t.baseline = t.done = 40
 t.size = 60
-assert "00:00:10" in t.status(20, "2B")
+t.rate.add(1, "2B")
+assert "00:00:10" in t.status(20, True)
 print("PASS")

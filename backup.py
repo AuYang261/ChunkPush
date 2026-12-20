@@ -132,9 +132,45 @@ def pause_key():
     return msvcrt.kbhit() and msvcrt.getwch().lower() == "p"
 
 
+from collections import deque
+
+
+class RollingRate:
+    """Time-weighted client reports, ignoring intervals without telemetry."""
+
+    def __init__(self):
+        self.samples = deque()
+        self.last = None
+        self.estimate = 0
+
+    def add(self, now, speed):
+        m = re.fullmatch(r"(\d+(?:\.\d+)?)([KMGT]?B)", speed)
+        if not m:
+            return
+        rate = float(m[1]) * 1024 ** ("B", "KB", "MB", "GB", "TB").index(m[2])
+        start = (
+            self.last if self.last is not None and 0 < now - self.last <= 5 else now - 1
+        )
+        self.last = now
+        self.samples.append((start, now, rate))
+        cutoff = now - 60
+        while self.samples and self.samples[0][1] <= cutoff:
+            self.samples.popleft()
+        if rate > 0:
+            span = sum(end - max(begin, cutoff) for begin, end, _ in self.samples)
+            self.estimate = (
+                sum(
+                    (end - max(begin, cutoff)) * value
+                    for begin, end, value in self.samples
+                )
+                / span
+            )
+
+
 class Transfer:
     def __init__(self, total=0):
         self.total = total
+        self.rate = RollingRate()
         self.pack_start = self.files = 0
         self.package = self.packages = self.volume = self.volumes = 1
         self.pack_size = self.pack_done = self.attempt = self.part_start = 0
@@ -144,20 +180,18 @@ class Transfer:
     def elapsed(self):
         return max(0, time.monotonic() - self.started - self.paused)
 
-    def status(self, current, speed):
+    def status(self, current, fresh):
         elapsed = self.elapsed()
         progress = self.done + min(self.size, max(0, current))
-        match = re.fullmatch(r"(\d+(?:\.\d+)?)([KMGT]?B)", speed)
-        rate = (
-            float(match[1]) * 1024 ** ("B", "KB", "MB", "GB", "TB").index(match[2])
-            if match
-            else 0
-        )
+        rate = self.rate.estimate
+        rate_text = human(rate) + "/s" if rate else "—"
+        if rate and not fresh:
+            rate_text += "（保留上次估算）"
 
         def remaining(amount):
             if amount <= 0:
                 return "00:00:00"
-            return duration(math.ceil(amount / rate)) if rate else "等待测速"
+            return duration(math.ceil(amount / rate)) if rate else "—"
 
         sent = progress - self.done
         pack_time = elapsed - self.pack_start
@@ -178,7 +212,7 @@ class Transfer:
                 row("本卷", sent, self.size),
                 row("本包", self.pack_done + sent, self.pack_size or self.size),
                 row("总体", progress, self.total),
-                f"实时 {speed}/s   按当前速度估算",
+                f"近 60 秒平均 {rate_text}",
                 f"本卷用时 {duration(seconds)}   本卷剩余约 {part_eta}",
                 f"本包用时 {duration(pack_time)}   本包剩余约 {pack_eta}",
                 f"本次用时 {duration(elapsed)}   全部剩余约 {eta}",
@@ -276,7 +310,7 @@ def wait_for_resume(proc, board, display):
     child.suspend()
     try:
         redraw = 0
-        panel = transfer.status(display[0], "0B")
+        panel = transfer.status(display[0], False)
         while True:
             if time.monotonic() >= redraw:
                 paused = duration(time.monotonic() - start)
@@ -301,10 +335,11 @@ def monitor(command, timeout):
         stderr=subprocess.STDOUT,
         stdin=subprocess.DEVNULL,
     )
+    transfer.rate.last = None
     last = time.monotonic()
     sampled = 0.0
     peak = -1
-    display = (0, "0B")
+    display = (0, False)
     reason = ""
 
     def read():
@@ -329,8 +364,9 @@ def monitor(command, timeout):
                     if current > peak:
                         peak = current
                         last = time.monotonic()
-                    display = (current, speed)
                     sampled = time.monotonic()
+                    transfer.rate.add(sampled, speed)
+                    display = (current, bool(re.search(r"[1-9]", speed)))
                 elif line:
                     msg = backend.diagnostic(line)
                     if msg != "客户端未返回可识别的成功信息":
@@ -348,7 +384,7 @@ def monitor(command, timeout):
             if pause_key():
                 try:
                     wait_for_resume(proc, board, display)
-                    display = (display[0], "0B")
+                    display = (display[0], False)
                 except psutil.NoSuchProcess:
                     break
                 last = time.monotonic()
@@ -358,7 +394,7 @@ def monitor(command, timeout):
                 panel = (
                     transfer.status(
                         display[0],
-                        display[1] if time.monotonic() - sampled < 5 else "0B",
+                        display[1] and time.monotonic() - sampled < 5,
                     )
                     + f"\n无进展 {gap}/{timeout:g}s   P 暂停/继续   Ctrl+C 返回菜单"
                 )

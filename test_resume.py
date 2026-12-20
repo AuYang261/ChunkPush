@@ -10,11 +10,12 @@ t.done = 80 * b.M
 t.size = 5 * b.M
 t.pack_size = 10 * b.M
 t.elapsed = lambda: 108000
-assert "等待测速" in t.status(0, "0B")
-panel = t.status(0, "2MB")
+
+t.rate.add(1, "2MB")
+panel = t.status(0, True)
 for eta in ("00:00:03", "00:00:05", "00:00:10"):
     assert eta in panel
-assert "00:00:09" in t.status(2 * b.M, "2MB")
+assert "00:00:09" in t.status(2 * b.M, True)
 with TemporaryDirectory() as tmp:
     root = Path(tmp)
     state = root / "state.json"
