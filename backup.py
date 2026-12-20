@@ -3,6 +3,7 @@ import os, re, shutil, subprocess, hashlib, getpass, json, secrets, datetime, te
 from pathlib import Path
 
 import sys
+import math
 
 TOOLS = Path(__file__).resolve().parent
 BASE = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else TOOLS
@@ -146,25 +147,24 @@ class Transfer:
     def status(self, current, speed):
         elapsed = self.elapsed()
         progress = self.done + min(self.size, max(0, current))
-        gained = progress - self.baseline
-        eta = "估算中"
-        if gained > 0 and elapsed >= 3 and self.total > progress:
-            eta = duration((self.total - progress) * elapsed / gained)
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)([KMGT]?B)", speed)
+        rate = (
+            float(match[1]) * 1024 ** ("B", "KB", "MB", "GB", "TB").index(match[2])
+            if match
+            else 0
+        )
+
+        def remaining(amount):
+            if amount <= 0:
+                return "00:00:00"
+            return duration(math.ceil(amount / rate)) if rate else "等待测速"
+
         sent = progress - self.done
         pack_time = elapsed - self.pack_start
-        pack_sent = self.pack_done + sent
-        pack_eta = (
-            duration((self.pack_size - pack_sent) * pack_time / pack_sent)
-            if pack_sent and pack_time >= 2
-            else "估算中"
-        )
         seconds = max(0, elapsed - self.part_start)
-        avg = gained / max(0.001, elapsed)
-        part_eta = (
-            duration((self.size - sent) * seconds / sent)
-            if sent and seconds >= 2
-            else "估算中"
-        )
+        eta = remaining(self.total - progress)
+        pack_eta = remaining(self.pack_size - self.pack_done - sent)
+        part_eta = remaining(self.size - sent)
 
         def row(title, amount, total):
             pct = min(1, amount / max(1, total))
@@ -178,7 +178,7 @@ class Transfer:
                 row("本卷", sent, self.size),
                 row("本包", self.pack_done + sent, self.pack_size or self.size),
                 row("总体", progress, self.total),
-                f"实时 {speed}/s   本次平均 {human(avg)}/s",
+                f"实时 {speed}/s   按当前速度估算",
                 f"本卷用时 {duration(seconds)}   本卷剩余约 {part_eta}",
                 f"本包用时 {duration(pack_time)}   本包剩余约 {pack_eta}",
                 f"本次用时 {duration(elapsed)}   全部剩余约 {eta}",
@@ -302,12 +302,13 @@ def monitor(command, timeout):
         stdin=subprocess.DEVNULL,
     )
     last = time.monotonic()
+    sampled = 0.0
     peak = -1
     display = (0, "0B")
     reason = ""
 
     def read():
-        nonlocal peak, last, reason, display
+        nonlocal peak, last, reason, display, sampled
         decoder = codecs.getincrementaldecoder("utf8")("replace")
         tail = ""
         while True:
@@ -329,6 +330,7 @@ def monitor(command, timeout):
                         peak = current
                         last = time.monotonic()
                     display = (current, speed)
+                    sampled = time.monotonic()
                 elif line:
                     msg = backend.diagnostic(line)
                     if msg != "客户端未返回可识别的成功信息":
@@ -354,7 +356,10 @@ def monitor(command, timeout):
             if time.monotonic() >= redraw:
                 gap = int(max(0, time.monotonic() - last))
                 panel = (
-                    transfer.status(*display)
+                    transfer.status(
+                        display[0],
+                        display[1] if time.monotonic() - sampled < 5 else "0B",
+                    )
                     + f"\n无进展 {gap}/{timeout:g}s   P 暂停/继续   Ctrl+C 返回菜单"
                 )
                 redraw = time.monotonic() + board.draw(panel)
@@ -473,14 +478,60 @@ def request_password(resuming):
     return password
 
 
-def backup(root, groups, limit, dest, user, password=None):
+def describe_job(root, groups, job, state, limit):
+    print("\n【继续上传】" if state.exists() else "\n【新建全量备份】")
+    print("源目录", root, "  单卷上限", human(limit))
+    print("远端目录", job["folder"])
+    if not state.exists():
+        print("没有匹配的本地进度。源文件、账号会话、目标或卷大小变化都会新建任务。")
+        return
+    done = job["done"]
+    total = sum(x[1] for batch in groups for x in batch)
+    completed = [
+        batch for i, batch in enumerate(groups, 1) if f"{i:05}共{len(groups):05}" in done
+    ]
+    size = sum(x[1] for batch in completed for x in batch)
+    stamp = datetime.datetime.fromtimestamp(state.stat().st_mtime)
+    print(f"进度记录更新于 {stamp:%Y-%m-%d %H:%M:%S}  ·  以下为本地记录，确认后复核远端")
+    print(
+        f"已完成 {len(done)}/{len(groups)} 包  ·  {sum(map(len,completed))}/{sum(map(len,groups))} 个文件"
+    )
+    print(
+        f"已完成 {human(size)} / {human(total)} ({size/max(1,total):.2%})  ·  剩余 {human(total-size)}"
+    )
+    if len(done) < len(groups):
+        batch = groups[len(done)]
+        print(
+            f"下一包 {len(done)+1}/{len(groups)}  ·  {len(batch)} 个文件  ·  {human(sum(x[1] for x in batch))}"
+        )
+        if job.get("pending"):
+            print(f"已有 {len(job['pending'])} 卷暂存密文，校验后复用。")
+    else:
+        print("所有包已记录，复核后补传完成清单。")
+
+
+def verify_done(folder, done):
+    start = time.monotonic()
+    for idx, rows in enumerate(done.values(), 1):
+        for vol, (name, size, _) in enumerate(rows, 1):
+
+            def verify():
+                text = f"复核远端包 {idx}/{len(done)}  卷 {vol}/{len(rows)}  已用 {duration(time.monotonic()-start)}"
+                with phase(text):
+                    return backend.remote_ok(folder, name, size)
+
+            retry("复核 " + name, verify)
+    if done:
+        print(f"已复核 {len(done)} 包，用时 {duration(time.monotonic()-start)}", flush=True)
+
+
+def backup(root, groups, limit, dest, user, password=None, low=None):
     global transfer
     key = hashlib.sha256(str((root, groups, limit, dest, user)).encode()).hexdigest()
     state = WORK / (key + ".json")
     resuming = state.exists()
     if resuming:
         job = json.loads(state.read_text(encoding="utf8"))
-        print("继续上次任务", job["folder"])
     else:
         tag = (
             datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
@@ -489,25 +540,29 @@ def backup(root, groups, limit, dest, user, password=None):
         )
         job = dict(folder=f"{dest}/{tag}_全量_共{len(groups):05}包_解压到同一目录", done={})
     if password is None:
+        describe_job(root, groups, job, state, limit)
+        if input("确认继续上传请输入 YES > " if resuming else "确认新建全量备份请输入 YES > ") != "YES":
+            return
         password = request_password(resuming)
     folder = job["folder"]
     code = hashlib.pbkdf2_hmac(
         "sha256", password.encode(), folder.encode(), 600000
     ).hex()
     check(job.setdefault("check", code) == code, "续传密码与上次不同")
+    if low is not None:
+        backend.priority(low)
+        backend.select_node(0)
     save(state, job)
     print(folder)
-    retry("连接远端", lambda: backend.mkdir(folder))
+    with phase("正在连接远端…"):
+        retry("连接远端", lambda: backend.mkdir(folder))
     done = job["done"]
+    verify_done(folder, done)
     transfer = Transfer(sum(x[1] for batch in groups for x in batch))
-    transfer.done = transfer.baseline = sum(
-        row[1] for rows in done.values() for row in rows
-    )
     for i, batch in enumerate(groups, 1):
         n = f"{i:05}共{len(groups):05}"
         if n in done:
-            for name, size, digest in done[n]:
-                retry("复核 " + name, lambda: backend.remote_ok(folder, name, size))
+            transfer.done += sum(x[1] for x in batch)
             continue
         stage = WORK / key
         if "pending" not in job:
@@ -531,12 +586,16 @@ def backup(root, groups, limit, dest, user, password=None):
         transfer.volumes = len(job["pending"])
         transfer.pack_done = 0
         transfer.pack_size = sum(row[1] for row in job["pending"])
+        transfer.total += transfer.pack_size - sum(x[1] for x in batch)
         for transfer.volume, (name, size, digest) in enumerate(job["pending"], 1):
             p = stage / name
-            check(
-                p.parent == stage and name.startswith(n + "_") and sha(p) == digest,
-                "暂存文件校验失败",
-            )
+            with phase(
+                f"包 {i}/{len(groups)}  卷 {transfer.volume}/{transfer.volumes}  校验暂存密文…"
+            ):
+                check(
+                    p.parent == stage and name.startswith(n + "_") and sha(p) == digest,
+                    "暂存文件校验失败",
+                )
             upload(folder, p)
             transfer.done += size
             transfer.pack_done += size
@@ -684,18 +743,13 @@ def run(mode, c):
     if mode == "1":
         return
     user = backend.login()
-    print("上传目标", dest, "。全量上传，不自动删除旧备份。源文件变化会开启新任务。")
-    if input("确认上传请输入 YES > ") != "YES":
-        return
     WORK.mkdir(exist_ok=True)
     import msvcrt
 
     with (WORK / "lock").open("a+b") as lock:
         msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        backend.priority(c["low"])
-        backend.select_node(0)
         try:
-            backup(root, groups, mb * M, dest, user)
+            backup(root, groups, mb * M, dest, user, low=c["low"])
         finally:
             if backend.node_index:
                 backend.select_node(0)
