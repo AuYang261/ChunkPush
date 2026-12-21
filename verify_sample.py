@@ -72,6 +72,41 @@ def restore(backend, folder, tmp, parts, password, seven, sha):
     return len(sizes), sum(sizes)
 
 
+def compare_originals(out, source, sha, expected):
+    root = source.resolve(strict=True)
+    results = {"一致": 0, "缺失": 0, "内容不同": 0, "读取失败": 0}
+    files = [p for p in out.rglob("*") if p.is_file()]
+    if len(files) != expected:
+        raise ValueError("解压文件列表发生变化，无法确认结果")
+    for i, path in enumerate(files, 1):
+        rel = path.relative_to(out)
+        print(f"\r原文件 SHA-256 核对 {i}/{expected}", end="", flush=True)
+        try:
+            original = (root / rel).resolve(strict=True)
+            if not original.is_relative_to(root) or not path.resolve(
+                strict=True
+            ).is_relative_to(out.resolve()):
+                raise OSError("路径超出目录范围")
+            before = original.stat()
+            same = sha(original) == sha(path)
+            after = original.stat()
+            if (before.st_mtime_ns, before.st_size) != (
+                after.st_mtime_ns,
+                after.st_size,
+            ):
+                raise OSError("核对时原文件发生变化")
+            status = "一致" if same else "内容不同"
+        except (FileNotFoundError, NotADirectoryError):
+            status = "缺失"
+        except (OSError, RuntimeError):
+            status = "读取失败"
+        results[status] += 1
+        if status != "一致" or i == 1:
+            print(f"\n[{status}] {rel}")
+    print()
+    return results
+
+
 def run(c, backend, work, seven, sha, human):
     backend.login()
     parent = c["dest"]
@@ -96,8 +131,32 @@ def run(c, backend, work, seven, sha, human):
         )
         if shutil.disk_usage(tmp).free < size * 2 + 128 * 1024**2:
             raise ValueError("暂存空间不足")
+        print("原文件根目录", c.get("source") or "未设置")
+        choice = input("回车使用该目录，或输入本次原文件根目录（- 仅验证解压）> ").strip().strip('"')
+        source = None
+        if choice != "-":
+            selected = choice or c.get("source")
+            if not selected or not Path(selected).is_dir():
+                raise ValueError("原文件目录不可用。可指定其他根目录，或选 - 仅验证解压。")
+            source = Path(selected).resolve(strict=True)
+            if tmp.resolve().is_relative_to(source) or source.is_relative_to(
+                work.resolve()
+            ):
+                raise ValueError("请指定独立于暂存目录的原文件根目录")
+            print("本次对照目录", source)
         password = getpass.getpass("输入解压密码开始下载验证（回车取消）> ")
         if not password:
             return
         count, total = restore(backend, folder, tmp, parts, password, seven, sha)
-    print(f"抽检通过。密文大小及 SHA-256 一致，成功解压 {count} 个文件，共 {human(total)}。临时文件已清理。")
+        results = (
+            compare_originals(tmp / "restored", source, sha, count) if source else None
+        )
+    print(f"密文校验和解压成功，共 {count} 个文件、{human(total)}。临时文件已清理。")
+    if results is None:
+        print("未核对本地原文件。")
+        return
+    print("  ".join(f"{k} {v}" for k, v in results.items()))
+    if results["一致"] == count:
+        print("抽检通过，本包所有文件与当前原件的 SHA-256 完全一致。")
+    else:
+        print("原件核对未全部通过。请检查源目录是否正确，以及备份后文件是否移动或修改。")

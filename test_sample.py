@@ -46,3 +46,22 @@ with tempfile.TemporaryDirectory(dir=b.BASE.parent) as tmp:
     else:
         raise AssertionError
 print("PASS")
+
+with tempfile.TemporaryDirectory() as d:
+    source = Path(d) / "src"
+    restored = Path(d) / "restored"
+    for base in (source, restored):
+        for sub in ("目录一", "目录二", "目录三", "目录四"):
+            (base / sub).mkdir(parents=True)
+            (base / sub / "同名.jpg").write_bytes(b"abcd")
+    (source / "目录二" / "同名.jpg").write_bytes(b"abce")
+    (source / "目录三" / "同名.jpg").unlink()
+
+    def read_test(p):
+        if p == source / "目录四" / "同名.jpg":
+            raise PermissionError()
+        return b.sha(p)
+
+    results = v.compare_originals(restored, source, read_test, 4)
+    assert results == {"一致": 1, "缺失": 1, "内容不同": 1, "读取失败": 1}
+print("Original comparison PASS")
