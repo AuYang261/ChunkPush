@@ -165,3 +165,57 @@ def select_node(index):
 
 def rotate_node():
     return select_node((node_index + 1) % len(NODES))
+
+
+def directories(parent):
+    listing = query("ls", parent)
+    return sorted(
+        re.findall(
+            r"(?m)\s(\d{4}-\d\d-\d\d_\d{6}_[a-f0-9]{8}_全量_共\d+包_解压到同一目录)/[ \t]*\r?$",
+            listing,
+        ),
+        reverse=True,
+    )
+
+
+def files(folder):
+    listing = query("ls", folder)
+    entries = {}
+    for number, unit, name in re.findall(
+        r"(?m)^[ \t]*\d+\s+([\d.]+)([KMGT]?B)\s+\d{4}-\d\d-\d\d \d\d:\d\d:\d\d[ \t]+(.+?)\s*$",
+        listing,
+    ):
+        factor = 1024 ** ("B", "KB", "MB", "GB", "TB").index(unit)
+        size = float(number) * factor
+        # CLI rounds to two decimals. Refine overlapping ranges via meta.
+        entries[name.strip()] = (size, factor * 0.006 if factor > 1 else 0)
+    return entries
+
+
+def exact_size(folder, name):
+    info = query("meta", folder + "/" + name)
+    m = re.search(r"文件大小[^\d\n]*(\d+),", info)
+    if not m:
+        raise ValueError("无法确认远端大小 " + name)
+    return int(m[1])
+
+
+def download(folder, name, target):
+    subprocess.run(
+        [
+            PCS,
+            "download",
+            "--saveto",
+            str(target),
+            "-p",
+            "1",
+            "--retry",
+            "2",
+            folder + "/" + name,
+        ],
+        check=True,
+    )
+    path = target / name
+    if not path.is_file() or path.is_symlink():
+        raise ValueError("下载未完成 " + name)
+    return path

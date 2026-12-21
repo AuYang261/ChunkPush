@@ -12,6 +12,7 @@ DEFAULTS = dict(source="", low=False, dest="/加密备份", mb=4096, stall=180, 
 
 WORK = BASE / "work"
 import baidu as backend
+import verify_sample
 
 ZIP = TOOLS / "7za.exe"
 M = 1024**2
@@ -811,12 +812,14 @@ def main():
             print("\n  ChunkPush  /  7-Zip 加密全量备份\n  " + "─" * 46)
             summary(c)
             print("  1 预览       2 新建或继续上传     3 登录和配额")
-            print("  4 退出登录   5 设置               0 关闭")
+            print("  4 退出登录   5 设置               6 下载最小包并解压验证\n  0 关闭")
             mode = input("选择 > ").strip()
             if mode == "0":
                 return
             if mode == "5":
                 settings(c)
+            elif mode == "6":
+                verify_sample.run(c, backend, WORK, seven, sha, human)
             elif mode == "3":
                 backend.login()
             elif mode == "4":
